@@ -17,6 +17,7 @@ import {
   MAX_RETRIES,
   moveToFailed,
   recoverPendingDeliveries,
+  startDeliveryRecoveryLoop,
 } from "./delivery-queue.js";
 import { DirectoryCache } from "./directory-cache.js";
 import { buildOutboundResultEnvelope } from "./envelope.js";
@@ -395,6 +396,79 @@ describe("delivery-queue", () => {
 
       expect(result).toEqual({ recovered: 0, failed: 0, skipped: 0 });
       expect(deliver).not.toHaveBeenCalled();
+    });
+  });
+
+  describe("startDeliveryRecoveryLoop", () => {
+    const instantDelay = async () => {};
+
+    it("runs immediately and can be stopped", async () => {
+      const deliver = vi.fn().mockResolvedValue([]);
+      const log = { info: vi.fn(), warn: vi.fn(), error: vi.fn() };
+
+      await enqueueDelivery({ channel: "whatsapp", to: "+1", payloads: [{ text: "a" }] }, tmpDir);
+
+      const loop = startDeliveryRecoveryLoop({
+        deliver,
+        log,
+        loadConfig: () => ({}),
+        stateDir: tmpDir,
+        everyMs: 60_000,
+        jitterMs: 0,
+        delay: instantDelay,
+      });
+
+      // Let the immediate run settle.
+      await vi.waitFor(() => expect(deliver).toHaveBeenCalledTimes(1));
+
+      await loop.stop();
+      expect(loop.isRunning()).toBe(false);
+    });
+
+    it("does not overlap recoveries when triggerNow is called repeatedly", async () => {
+      let resolveDeliver: (() => void) | null = null;
+      let callCount = 0;
+      const deliver = vi.fn(() => {
+        callCount += 1;
+        if (callCount === 1) {
+          return new Promise<void>((resolve) => {
+            resolveDeliver = resolve;
+          });
+        }
+        return Promise.resolve();
+      });
+      const log = { info: vi.fn(), warn: vi.fn(), error: vi.fn() };
+
+      await enqueueDelivery({ channel: "telegram", to: "2", payloads: [{ text: "b" }] }, tmpDir);
+
+      const loop = startDeliveryRecoveryLoop({
+        deliver,
+        log,
+        loadConfig: () => ({}),
+        stateDir: tmpDir,
+        everyMs: 60_000,
+        jitterMs: 0,
+        delay: instantDelay,
+      });
+
+      await vi.waitFor(() => expect(deliver).toHaveBeenCalledTimes(1));
+
+      const triggerA = loop.triggerNow();
+      const triggerB = loop.triggerNow();
+      const triggerC = loop.triggerNow();
+
+      // No extra overlap while first run is still in-flight.
+      expect(deliver).toHaveBeenCalledTimes(1);
+
+      resolveDeliver?.();
+      await Promise.all([triggerA, triggerB, triggerC]);
+
+      await enqueueDelivery({ channel: "slack", to: "#c", payloads: [{ text: "c" }] }, tmpDir);
+
+      // Explicitly trigger a second pass after first run settles.
+      await loop.triggerNow();
+      await vi.waitFor(() => expect(deliver).toHaveBeenCalledTimes(2));
+      await loop.stop();
     });
   });
 });

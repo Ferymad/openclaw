@@ -1,5 +1,6 @@
 import path from "node:path";
 import type { CanvasHostServer } from "../canvas-host/server.js";
+import type { DeliveryRecoveryLoop } from "../infra/outbound/delivery-queue.js";
 import type { PluginServicesHandle } from "../plugins/services.js";
 import type { RuntimeEnv } from "../runtime.js";
 import type { ControlUiRootState } from "./control-ui.js";
@@ -506,18 +507,21 @@ export async function startGatewayServer(
     void cron.start().catch((err) => logCron.error(`failed to start: ${String(err)}`));
   }
 
-  // Recover pending outbound deliveries from previous crash/restart.
+  let deliveryRecoveryLoop: DeliveryRecoveryLoop | null = null;
+  // Recover pending outbound deliveries from previous crash/restart,
+  // then keep retrying periodically during runtime to survive transient outages.
   if (!minimalTestGateway) {
     void (async () => {
-      const { recoverPendingDeliveries } = await import("../infra/outbound/delivery-queue.js");
+      const { startDeliveryRecoveryLoop } = await import("../infra/outbound/delivery-queue.js");
       const { deliverOutboundPayloads } = await import("../infra/outbound/deliver.js");
       const logRecovery = log.child("delivery-recovery");
-      await recoverPendingDeliveries({
+      deliveryRecoveryLoop = startDeliveryRecoveryLoop({
         deliver: deliverOutboundPayloads,
         log: logRecovery,
-        cfg: cfgAtStart,
+        loadConfig,
+        runImmediately: true,
       });
-    })().catch((err) => log.error(`Delivery recovery failed: ${String(err)}`));
+    })().catch((err) => log.error(`Delivery recovery startup failed: ${String(err)}`));
   }
 
   const execApprovalManager = new ExecApprovalManager();
@@ -720,6 +724,7 @@ export async function startGatewayServer(
       }
       skillsChangeUnsub();
       authRateLimiter?.dispose();
+      await deliveryRecoveryLoop?.stop();
       await close(opts);
     },
   };
