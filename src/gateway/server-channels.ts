@@ -29,6 +29,52 @@ function createRuntimeStore(): ChannelRuntimeStore {
   };
 }
 
+function resolveTimeoutMs(envKey: string, fallbackMs: number): number {
+  const raw = process.env[envKey]?.trim();
+  if (!raw) {
+    return fallbackMs;
+  }
+  const parsed = Number.parseInt(raw, 10);
+  if (!Number.isFinite(parsed) || parsed <= 0) {
+    return fallbackMs;
+  }
+  return parsed;
+}
+
+const DEFAULT_CHANNEL_START_CHECK_TIMEOUT_MS = 15_000;
+const DEFAULT_CHANNEL_STOP_TIMEOUT_MS = 20_000;
+
+const CHANNEL_START_CHECK_TIMEOUT_MS = resolveTimeoutMs(
+  "OPENCLAW_CHANNEL_START_TIMEOUT_MS",
+  DEFAULT_CHANNEL_START_CHECK_TIMEOUT_MS,
+);
+const CHANNEL_STOP_TIMEOUT_MS = resolveTimeoutMs(
+  "OPENCLAW_CHANNEL_STOP_TIMEOUT_MS",
+  DEFAULT_CHANNEL_STOP_TIMEOUT_MS,
+);
+
+function withTimeout<T>(promise: Promise<T>, timeoutMs: number, label: string): Promise<T> {
+  if (timeoutMs <= 0) {
+    return promise;
+  }
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => {
+      reject(new Error(`${label} timed out after ${timeoutMs}ms`));
+    }, timeoutMs);
+    timer.unref?.();
+    promise.then(
+      (value) => {
+        clearTimeout(timer);
+        resolve(value);
+      },
+      (err) => {
+        clearTimeout(timer);
+        reject(err);
+      },
+    );
+  });
+}
+
 function isAccountEnabled(account: unknown): boolean {
   if (!account || typeof account !== "object") {
     return true;
@@ -109,71 +155,97 @@ export function createChannelManager(opts: ChannelManagerOptions): ChannelManage
 
     await Promise.all(
       accountIds.map(async (id) => {
-        if (store.tasks.has(id)) {
-          return;
-        }
-        const account = plugin.config.resolveAccount(cfg, id);
-        const enabled = plugin.config.isEnabled
-          ? plugin.config.isEnabled(account, cfg)
-          : isAccountEnabled(account);
-        if (!enabled) {
-          setRuntime(channelId, id, {
-            accountId: id,
-            running: false,
-            lastError: plugin.config.disabledReason?.(account, cfg) ?? "disabled",
-          });
-          return;
-        }
-
-        let configured = true;
-        if (plugin.config.isConfigured) {
-          configured = await plugin.config.isConfigured(account, cfg);
-        }
-        if (!configured) {
-          setRuntime(channelId, id, {
-            accountId: id,
-            running: false,
-            lastError: plugin.config.unconfiguredReason?.(account, cfg) ?? "not configured",
-          });
-          return;
-        }
-
-        const abort = new AbortController();
-        store.aborts.set(id, abort);
-        setRuntime(channelId, id, {
-          accountId: id,
-          running: true,
-          lastStartAt: Date.now(),
-          lastError: null,
-        });
-
         const log = channelLogs[channelId];
-        const task = startAccount({
-          cfg,
-          accountId: id,
-          account,
-          runtime: channelRuntimeEnvs[channelId],
-          abortSignal: abort.signal,
-          log,
-          getStatus: () => getRuntime(channelId, id),
-          setStatus: (next) => setRuntime(channelId, id, next),
-        });
-        const tracked = Promise.resolve(task)
-          .catch((err) => {
-            const message = formatErrorMessage(err);
-            setRuntime(channelId, id, { accountId: id, lastError: message });
-            log.error?.(`[${id}] channel exited: ${message}`);
-          })
-          .finally(() => {
-            store.aborts.delete(id);
-            store.tasks.delete(id);
+        try {
+          if (store.tasks.has(id)) {
+            return;
+          }
+          const account = plugin.config.resolveAccount(cfg, id);
+          const enabled = plugin.config.isEnabled
+            ? plugin.config.isEnabled(account, cfg)
+            : isAccountEnabled(account);
+          if (!enabled) {
             setRuntime(channelId, id, {
               accountId: id,
               running: false,
-              lastStopAt: Date.now(),
+              lastError: plugin.config.disabledReason?.(account, cfg) ?? "disabled",
             });
+            return;
+          }
+
+          let configured = true;
+          if (plugin.config.isConfigured) {
+            configured = await withTimeout(
+              Promise.resolve(plugin.config.isConfigured(account, cfg)),
+              CHANNEL_START_CHECK_TIMEOUT_MS,
+              `${channelId}[${id}] isConfigured`,
+            );
+          }
+          if (!configured) {
+            setRuntime(channelId, id, {
+              accountId: id,
+              running: false,
+              lastError: plugin.config.unconfiguredReason?.(account, cfg) ?? "not configured",
+            });
+            return;
+          }
+
+          const abort = new AbortController();
+          store.aborts.set(id, abort);
+          setRuntime(channelId, id, {
+            accountId: id,
+            running: true,
+            lastStartAt: Date.now(),
+            lastError: null,
           });
-        store.tasks.set(id, tracked);
+
+          const task = Promise.resolve(
+            startAccount({
+              cfg,
+              accountId: id,
+              account,
+              runtime: channelRuntimeEnvs[channelId],
+              abortSignal: abort.signal,
+              log,
+              getStatus: () => getRuntime(channelId, id),
+              setStatus: (next) => setRuntime(channelId, id, next),
+            }),
+          );
+          const tracked = task
+            .catch((err) => {
+              const message = formatErrorMessage(err);
+              setRuntime(channelId, id, { accountId: id, lastError: message });
+              log.error?.(`[${id}] channel exited: ${message}`);
+            })
+            .finally(() => {
+              // Avoid clobbering a newer task/runtime if this completion is stale.
+              if (store.tasks.get(id) !== tracked) {
+                return;
+              }
+              if (store.aborts.get(id) !== abort) {
+                return;
+              }
+              store.aborts.delete(id);
+              store.tasks.delete(id);
+              setRuntime(channelId, id, {
+                accountId: id,
+                running: false,
+                lastStopAt: Date.now(),
+              });
+            });
+          store.tasks.set(id, tracked);
+        } catch (err) {
+          const message = formatErrorMessage(err);
+          store.aborts.delete(id);
+          store.tasks.delete(id);
+          setRuntime(channelId, id, {
+            accountId: id,
+            running: false,
+            lastError: message,
+            lastStopAt: Date.now(),
+          });
+          log.error?.(`[${id}] channel start failed: ${message}`);
+        }
       }),
     );
   };
@@ -198,36 +270,73 @@ export function createChannelManager(opts: ChannelManagerOptions): ChannelManage
 
     await Promise.all(
       Array.from(knownIds.values()).map(async (id) => {
+        const log = channelLogs[channelId];
         const abort = store.aborts.get(id);
         const task = store.tasks.get(id);
         if (!abort && !task && !plugin?.gateway?.stopAccount) {
           return;
         }
         abort?.abort();
+        let stopError: string | null = null;
         if (plugin?.gateway?.stopAccount) {
           const account = plugin.config.resolveAccount(cfg, id);
-          await plugin.gateway.stopAccount({
-            cfg,
-            accountId: id,
-            account,
-            runtime: channelRuntimeEnvs[channelId],
-            abortSignal: abort?.signal ?? new AbortController().signal,
-            log: channelLogs[channelId],
-            getStatus: () => getRuntime(channelId, id),
-            setStatus: (next) => setRuntime(channelId, id, next),
-          });
+          const fallbackSignal =
+            typeof AbortSignal.abort === "function"
+              ? AbortSignal.abort()
+              : (() => {
+                  const ctrl = new AbortController();
+                  ctrl.abort();
+                  return ctrl.signal;
+                })();
+          try {
+            await withTimeout(
+              Promise.resolve(
+                plugin.gateway.stopAccount({
+                  cfg,
+                  accountId: id,
+                  account,
+                  runtime: channelRuntimeEnvs[channelId],
+                  abortSignal: abort?.signal ?? fallbackSignal,
+                  log,
+                  getStatus: () => getRuntime(channelId, id),
+                  setStatus: (next) => setRuntime(channelId, id, next),
+                }),
+              ),
+              CHANNEL_STOP_TIMEOUT_MS,
+              `${channelId}[${id}] stopAccount`,
+            );
+          } catch (err) {
+            stopError = formatErrorMessage(err);
+            log.error?.(`[${id}] channel stop failed: ${stopError}`);
+          }
         }
-        try {
-          await task;
-        } catch {
-          // ignore
+        let taskSettled = !task;
+        if (task) {
+          try {
+            await withTimeout(task, CHANNEL_STOP_TIMEOUT_MS, `${channelId}[${id}] task shutdown`);
+            taskSettled = true;
+          } catch (err) {
+            stopError = stopError ?? formatErrorMessage(err);
+            log.error?.(`[${id}] channel task shutdown failed: ${stopError}`);
+          }
         }
-        store.aborts.delete(id);
-        store.tasks.delete(id);
+
+        // Only clear registry entries when the tracked task has actually settled.
+        // If shutdown timed out, keep references so startChannel cannot spawn duplicates.
+        if (taskSettled) {
+          if (!task || store.tasks.get(id) === task) {
+            store.tasks.delete(id);
+          }
+          if (!abort || store.aborts.get(id) === abort) {
+            store.aborts.delete(id);
+          }
+        }
+
         setRuntime(channelId, id, {
           accountId: id,
-          running: false,
-          lastStopAt: Date.now(),
+          running: taskSettled ? false : Boolean(store.tasks.get(id)),
+          ...(taskSettled ? { lastStopAt: Date.now() } : {}),
+          ...(stopError ? { lastError: stopError } : {}),
         });
       }),
     );

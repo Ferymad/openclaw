@@ -61,4 +61,21 @@ describe("agent-events sequencing", () => {
 
     expect(phases).toEqual(["start", "end"]);
   });
+
+  test("resets sequence after lifecycle terminal events", () => {
+    const seen: number[] = [];
+    const stop = onAgentEvent((evt) => {
+      if (evt.runId === "run-cleanup") {
+        seen.push(evt.seq);
+      }
+    });
+
+    emitAgentEvent({ runId: "run-cleanup", stream: "lifecycle", data: { phase: "start" } });
+    emitAgentEvent({ runId: "run-cleanup", stream: "lifecycle", data: { phase: "end" } });
+    emitAgentEvent({ runId: "run-cleanup", stream: "lifecycle", data: { phase: "start" } });
+
+    stop();
+
+    expect(seen).toEqual([1, 2, 1]);
+  });
 });

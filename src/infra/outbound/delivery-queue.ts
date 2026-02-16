@@ -312,4 +312,123 @@ export async function recoverPendingDeliveries(opts: {
   return { recovered, failed, skipped };
 }
 
+export type DeliveryRecoveryLoop = {
+  triggerNow: () => Promise<void>;
+  stop: (opts?: { wait?: boolean }) => Promise<void>;
+  isRunning: () => boolean;
+};
+
+export type DeliveryRecoveryLoopOptions = {
+  deliver: DeliverFn;
+  log: RecoveryLogger;
+  loadConfig: () => OpenClawConfig;
+  stateDir?: string;
+  everyMs?: number;
+  jitterMs?: number;
+  maxRecoveryMs?: number;
+  runImmediately?: boolean;
+  delay?: (ms: number) => Promise<void>;
+  setTimeoutFn?: typeof setTimeout;
+  clearTimeoutFn?: typeof clearTimeout;
+};
+
+const DEFAULT_RECOVERY_LOOP_EVERY_MS = 60_000;
+const DEFAULT_RECOVERY_LOOP_JITTER_MS = 5_000;
+
+function resolveLoopDelayMs(everyMs: number, jitterMs: number): number {
+  if (jitterMs <= 0) {
+    return everyMs;
+  }
+  return everyMs + Math.floor(Math.random() * (jitterMs + 1));
+}
+
+export function startDeliveryRecoveryLoop(opts: DeliveryRecoveryLoopOptions): DeliveryRecoveryLoop {
+  const setTimeoutFn = opts.setTimeoutFn ?? setTimeout;
+  const clearTimeoutFn = opts.clearTimeoutFn ?? clearTimeout;
+  const everyMs = Math.max(1_000, Math.floor(opts.everyMs ?? DEFAULT_RECOVERY_LOOP_EVERY_MS));
+  const jitterMs = Math.max(0, Math.floor(opts.jitterMs ?? DEFAULT_RECOVERY_LOOP_JITTER_MS));
+
+  let stopped = false;
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  let inFlight: Promise<void> | null = null;
+
+  const schedule = () => {
+    if (stopped) {
+      return;
+    }
+    if (timer) {
+      clearTimeoutFn(timer);
+      timer = null;
+    }
+    timer = setTimeoutFn(
+      () => {
+        void runOnce();
+      },
+      resolveLoopDelayMs(everyMs, jitterMs),
+    );
+    if (typeof timer === "object" && timer && "unref" in timer) {
+      timer.unref?.();
+    }
+  };
+
+  const runOnce = async () => {
+    if (stopped) {
+      return;
+    }
+    if (inFlight) {
+      return inFlight;
+    }
+
+    inFlight = (async () => {
+      try {
+        await recoverPendingDeliveries({
+          deliver: opts.deliver,
+          log: opts.log,
+          cfg: opts.loadConfig(),
+          stateDir: opts.stateDir,
+          delay: opts.delay,
+          maxRecoveryMs: opts.maxRecoveryMs,
+        });
+      } catch (err) {
+        opts.log.error(`delivery recovery loop failed: ${String(err)}`);
+      } finally {
+        inFlight = null;
+        schedule();
+      }
+    })();
+
+    return inFlight;
+  };
+
+  if (opts.runImmediately !== false) {
+    void runOnce();
+  } else {
+    schedule();
+  }
+
+  return {
+    triggerNow: async () => {
+      if (stopped) {
+        return;
+      }
+      if (timer) {
+        clearTimeoutFn(timer);
+        timer = null;
+      }
+      await runOnce();
+    },
+    stop: async (stopOpts) => {
+      stopped = true;
+      if (timer) {
+        clearTimeoutFn(timer);
+        timer = null;
+      }
+      if (stopOpts?.wait !== false && inFlight) {
+        await inFlight;
+      }
+    },
+    isRunning: () => Boolean(inFlight),
+  };
+}
+
 export { MAX_RETRIES };

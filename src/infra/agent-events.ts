@@ -48,10 +48,16 @@ export function getAgentRunContext(runId: string) {
 
 export function clearAgentRunContext(runId: string) {
   runContextById.delete(runId);
+  seqByRun.delete(runId);
 }
 
 export function resetAgentRunContextForTest() {
   runContextById.clear();
+  seqByRun.clear();
+}
+
+export function getAgentRunStateCountForTest() {
+  return seqByRun.size;
 }
 
 export function emitAgentEvent(event: Omit<AgentEventPayload, "seq" | "ts">) {
@@ -74,6 +80,14 @@ export function emitAgentEvent(event: Omit<AgentEventPayload, "seq" | "ts">) {
     } catch {
       /* ignore */
     }
+  }
+
+  const lifecyclePhase =
+    enriched.stream === "lifecycle" && typeof enriched.data?.phase === "string"
+      ? enriched.data.phase
+      : null;
+  if (lifecyclePhase === "end" || lifecyclePhase === "error") {
+    clearAgentRunContext(enriched.runId);
   }
 }
 
