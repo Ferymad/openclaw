@@ -218,6 +218,13 @@ export function createChannelManager(opts: ChannelManagerOptions): ChannelManage
               log.error?.(`[${id}] channel exited: ${message}`);
             })
             .finally(() => {
+              // Avoid clobbering a newer task/runtime if this completion is stale.
+              if (store.tasks.get(id) !== tracked) {
+                return;
+              }
+              if (store.aborts.get(id) !== abort) {
+                return;
+              }
               store.aborts.delete(id);
               store.tasks.delete(id);
               setRuntime(channelId, id, {
@@ -273,6 +280,14 @@ export function createChannelManager(opts: ChannelManagerOptions): ChannelManage
         let stopError: string | null = null;
         if (plugin?.gateway?.stopAccount) {
           const account = plugin.config.resolveAccount(cfg, id);
+          const fallbackSignal =
+            typeof AbortSignal.abort === "function"
+              ? AbortSignal.abort()
+              : (() => {
+                  const ctrl = new AbortController();
+                  ctrl.abort();
+                  return ctrl.signal;
+                })();
           try {
             await withTimeout(
               Promise.resolve(
@@ -281,7 +296,7 @@ export function createChannelManager(opts: ChannelManagerOptions): ChannelManage
                   accountId: id,
                   account,
                   runtime: channelRuntimeEnvs[channelId],
-                  abortSignal: abort?.signal ?? new AbortController().signal,
+                  abortSignal: abort?.signal ?? fallbackSignal,
                   log,
                   getStatus: () => getRuntime(channelId, id),
                   setStatus: (next) => setRuntime(channelId, id, next),
@@ -295,19 +310,32 @@ export function createChannelManager(opts: ChannelManagerOptions): ChannelManage
             log.error?.(`[${id}] channel stop failed: ${stopError}`);
           }
         }
-        try {
-          if (task) {
+        let taskSettled = !task;
+        if (task) {
+          try {
             await withTimeout(task, CHANNEL_STOP_TIMEOUT_MS, `${channelId}[${id}] task shutdown`);
+            taskSettled = true;
+          } catch (err) {
+            stopError = stopError ?? formatErrorMessage(err);
+            log.error?.(`[${id}] channel task shutdown failed: ${stopError}`);
           }
-        } catch {
-          // ignore (task timeout/error is reflected by lastError below)
         }
-        store.aborts.delete(id);
-        store.tasks.delete(id);
+
+        // Only clear registry entries when the tracked task has actually settled.
+        // If shutdown timed out, keep references so startChannel cannot spawn duplicates.
+        if (taskSettled) {
+          if (!task || store.tasks.get(id) === task) {
+            store.tasks.delete(id);
+          }
+          if (!abort || store.aborts.get(id) === abort) {
+            store.aborts.delete(id);
+          }
+        }
+
         setRuntime(channelId, id, {
           accountId: id,
-          running: false,
-          lastStopAt: Date.now(),
+          running: taskSettled ? false : Boolean(store.tasks.get(id)),
+          ...(taskSettled ? { lastStopAt: Date.now() } : {}),
           ...(stopError ? { lastError: stopError } : {}),
         });
       }),

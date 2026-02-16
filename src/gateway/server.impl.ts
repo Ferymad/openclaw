@@ -508,10 +508,11 @@ export async function startGatewayServer(
   }
 
   let deliveryRecoveryLoop: DeliveryRecoveryLoop | null = null;
+  let deliveryRecoveryInitPromise: Promise<void> | null = null;
   // Recover pending outbound deliveries from previous crash/restart,
   // then keep retrying periodically during runtime to survive transient outages.
   if (!minimalTestGateway) {
-    void (async () => {
+    deliveryRecoveryInitPromise = (async () => {
       const { startDeliveryRecoveryLoop } = await import("../infra/outbound/delivery-queue.js");
       const { deliverOutboundPayloads } = await import("../infra/outbound/deliver.js");
       const logRecovery = log.child("delivery-recovery");
@@ -521,7 +522,9 @@ export async function startGatewayServer(
         loadConfig,
         runImmediately: true,
       });
-    })().catch((err) => log.error(`Delivery recovery startup failed: ${String(err)}`));
+    })().catch((err) => {
+      log.error(`Delivery recovery startup failed: ${String(err)}`);
+    });
   }
 
   const execApprovalManager = new ExecApprovalManager();
@@ -724,6 +727,7 @@ export async function startGatewayServer(
       }
       skillsChangeUnsub();
       authRateLimiter?.dispose();
+      await deliveryRecoveryInitPromise;
       await deliveryRecoveryLoop?.stop();
       await close(opts);
     },

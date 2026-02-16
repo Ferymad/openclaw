@@ -10,12 +10,15 @@ import {
 
 describe("delivery recovery loop (e2e)", () => {
   let tmpDir: string;
+  let activeLoop: ReturnType<typeof startDeliveryRecoveryLoop> | null = null;
 
   beforeEach(() => {
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "openclaw-dq-loop-e2e-"));
   });
 
-  afterEach(() => {
+  afterEach(async () => {
+    await activeLoop?.stop();
+    activeLoop = null;
     fs.rmSync(tmpDir, { recursive: true, force: true });
   });
 
@@ -39,11 +42,12 @@ describe("delivery recovery loop (e2e)", () => {
       log,
       loadConfig: () => ({}),
       stateDir: tmpDir,
-      everyMs: 30,
+      everyMs: 60_000,
       jitterMs: 0,
       delay: async () => {},
       runImmediately: true,
     });
+    activeLoop = loop;
 
     await vi.waitFor(async () => {
       const pending = await loadPendingDeliveries(tmpDir);
@@ -60,6 +64,7 @@ describe("delivery recovery loop (e2e)", () => {
 
     expect(attempts).toBeGreaterThanOrEqual(2);
     await loop.stop();
+    activeLoop = null;
   });
 
   it("survives restart: failed queue is recovered by next loop instance", async () => {
@@ -79,6 +84,7 @@ describe("delivery recovery loop (e2e)", () => {
       delay: async () => {},
       runImmediately: true,
     });
+    activeLoop = firstLoop;
 
     await vi.waitFor(async () => {
       const pending = await loadPendingDeliveries(tmpDir);
@@ -87,6 +93,7 @@ describe("delivery recovery loop (e2e)", () => {
     });
 
     await firstLoop.stop();
+    activeLoop = null;
 
     const secondDeliver = vi.fn(async () => {});
     const secondLoop = startDeliveryRecoveryLoop({
@@ -99,6 +106,7 @@ describe("delivery recovery loop (e2e)", () => {
       delay: async () => {},
       runImmediately: true,
     });
+    activeLoop = secondLoop;
 
     await vi.waitFor(async () => {
       const remaining = await loadPendingDeliveries(tmpDir);
@@ -107,5 +115,6 @@ describe("delivery recovery loop (e2e)", () => {
 
     expect(secondDeliver).toHaveBeenCalledTimes(1);
     await secondLoop.stop();
+    activeLoop = null;
   });
 });

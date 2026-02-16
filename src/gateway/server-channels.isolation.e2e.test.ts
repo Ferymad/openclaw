@@ -145,7 +145,7 @@ describe("channel lifecycle isolation (e2e)", () => {
 
     expect(elapsed).toBeLessThan(500);
     const snapshot = manager.getRuntimeSnapshot();
-    expect(snapshot.channelAccounts.hangstop?.default?.running).toBe(false);
+    expect(snapshot.channelAccounts.hangstop?.default?.running).toBe(true);
     expect(snapshot.channelAccounts.hangstop?.default?.lastError).toContain("timed out");
   });
 });

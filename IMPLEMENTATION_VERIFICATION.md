@@ -24,6 +24,7 @@ Scope: Validate P0-A/P0-B/P0-C from `PRD_ASSISTANT_NEEDS_IMPLEMENTATION.md`.
     - graceful `stop()`.
 - `src/gateway/server.impl.ts`
   - Gateway now starts continuous delivery recovery loop (not startup-only one-shot).
+  - Added initialization-promise guard to remove startup/close race.
   - Loop is stopped during gateway close.
 - `src/infra/outbound/outbound.test.ts`
   - Added loop behavior tests (immediate run + no-overlap).
@@ -35,6 +36,8 @@ Scope: Validate P0-A/P0-B/P0-C from `PRD_ASSISTANT_NEEDS_IMPLEMENTATION.md`.
     - `isConfigured` checks,
     - `stopAccount` calls,
     - task shutdown waits.
+  - Uses a pre-aborted fallback signal for `stopAccount` when no tracked abort controller exists.
+  - Prevents stale task finalizers from clobbering newer channel tasks/state.
   - Start/stop errors are isolated per channel account and written to runtime status.
 - `src/gateway/server-channels.test.ts`
   - Added tests for startup hang isolation and stop timeout non-deadlock.
